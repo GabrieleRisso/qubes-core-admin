@@ -1,0 +1,200 @@
+{% if vm.audiovm is defined and vm.audiovm %}
+ {% set audiovm_xid = vm.audiovm.xid %}
+{% else %}
+ {% set audiovm_xid = -1 %}
+{% endif %}
+<domain type="kvm">
+    {% block basic %}
+        <name>{{ vm.name }}</name>
+        <uuid>{{ vm.uuid }}</uuid>
+        {% if vm.maxmem == 0 or
+            vm.devices['pci'].get_assigned_devices() | list -%}
+            <memory unit="MiB">{{ vm.memory }}</memory>
+        {% else -%}
+            <memory unit="MiB">{{ vm.maxmem }}</memory>
+        {% endif -%}
+        <currentMemory unit="MiB">{{ vm.memory }}</currentMemory>
+        <vcpu placement="static">{{ vm.vcpus }}</vcpu>
+    {% endblock %}
+    {% block cpu %}
+        <cpu mode='host-passthrough'>
+            <!-- disable nested virtualization by default -->
+            <feature name='vmx' policy='disable'/>
+            <feature name='svm' policy='disable'/>
+            {% if vm.app.host.cpu_family_model in [(6, 58), (6, 62)] -%}
+                <feature name='rdrand' policy='disable'/>
+            {% endif -%}
+            <!-- let the guest know the TSC is safe to use (no migration) -->
+            <feature name='invtsc' policy='require'/>
+        </cpu>
+    {% endblock %}
+    <os>
+        {% block os %}
+            <type arch="x86_64" machine="q35">hvm</type>
+            {% if vm.features.check_with_template('uefi', False) -%}
+                <loader readonly="yes" type="pflash">/usr/share/edk2/ovmf/OVMF_CODE.fd</loader>
+                <nvram>/var/lib/libvirt/qemu/nvram/{{ vm.name }}_VARS.fd</nvram>
+            {% else -%}
+                <boot dev="hd" />
+            {% endif -%}
+
+            {% if vm.kernel %}
+                <kernel>{{ vm.kernel_path }}</kernel>
+                {% if vm.initramfs_path -%}
+                <initrd>{{ vm.initramfs_path }}</initrd>
+                {% endif -%}
+                {% if vm.features.check_with_template('no-default-kernelopts', False) -%}
+                <cmdline>{{ vm.kernelopts }}{{ vm.bootmode_kernelopts }}</cmdline>
+                {% elif vm.features.check_with_template('apparmor', '0') == '1' -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }} apparmor=1 security=apparmor{{ vm.bootmode_kernelopts }}</cmdline>
+                {% elif vm.features.check_with_template('selinux', '0') == '1' -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }} selinux=1 security=selinux{{ vm.bootmode_kernelopts }}</cmdline>
+                {% else -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }}{{ vm.bootmode_kernelopts }}</cmdline>
+                {% endif -%}
+            {% endif %}
+        {% endblock %}
+    </os>
+
+    <features>
+        {% block features %}
+            <pae/>
+            <acpi/>
+            <apic/>
+            <kvm>
+                <hidden state='on'/>
+            </kvm>
+            <ioapic driver='kvm'/>
+        {% endblock %}
+    </features>
+
+    {% block clock %}
+        {% set timezone = vm.features.check_with_template('timezone', '').lower() %}
+        {% if timezone == 'localtime' %}
+            <clock offset="variable" adjustment="0" basis="localtime">
+        {% elif timezone.strip('-').isdigit() %}
+            <clock offset="variable" adjustment="{{ timezone }}" basis="utc">
+        {% else %}
+            <clock offset="variable" adjustment="0" basis="utc">
+        {% endif %}
+                <timer name="rtc" tickpolicy="catchup"/>
+                <timer name="pit" tickpolicy="delay"/>
+                <timer name="hpet" present="no"/>
+                <timer name="tsc" mode="native"/>
+            </clock>
+    {% endblock %}
+
+    {% block on %}
+        <on_poweroff>destroy</on_poweroff>
+        <on_reboot>destroy</on_reboot>
+        <on_crash>destroy</on_crash>
+    {% endblock %}
+
+    <devices>
+        {% block devices %}
+            <emulator>/usr/bin/qemu-system-x86_64</emulator>
+
+            {#
+                Block device letter counter.
+                Jinja 2.10+ supports namespace() for this, but we keep
+                backwards compatibility with the dict trick.
+            #}
+            {% set counter = {'i': 0} %}
+            {% set dd = ['e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y']
+            %}
+            {% for device in vm.block_devices %}
+                <disk type="block" device="{{ device.devtype }}">
+                    <driver name="qemu" type="raw" cache="none" io="native"/>
+                    <source dev="{{ device.path }}" />
+                    {% if device.name == 'root' %}
+                        <target dev="vda" bus="virtio"/>
+                    {% elif device.name == 'private' %}
+                        <target dev="vdb" bus="virtio"/>
+                    {% elif device.name == 'volatile' %}
+                        <target dev="vdc" bus="virtio"/>
+                    {% elif device.name == 'kernel' %}
+                        <target dev="vdd" bus="virtio"/>
+                    {% else %}
+                        <target dev="vd{{dd[counter.i]}}" bus="virtio"/>
+                        {% if counter.update({'i': counter.i + 1}) %}{% endif %}
+                    {% endif %}
+
+                    {% if not device.rw %}
+                        <readonly />
+                    {% endif %}
+                </disk>
+            {% endfor %}
+
+            {# start external devices from vdi #}
+            {% set counter = {'i': 4} %}
+            {% for assignment in vm.devices.block.get_assigned_devices(True) %}
+                {% for device in assignment.devices %}
+                    {% set options = assignment.options %}
+                    {% include 'libvirt/devices/block-kvm.xml' %}
+                {% endfor %}
+            {% endfor %}
+
+            {% block network %}
+                {% if vm.netvm %}
+                    {% include 'libvirt/devices/net-kvm.xml' with context %}
+                {% endif %}
+            {% endblock %}
+
+            {% for assignment in vm.devices.pci.get_assigned_devices(True) %}
+                {% for device in assignment.devices %}
+                    {% set options = assignment.options %}
+                    {% include 'libvirt/devices/pci-kvm.xml' %}
+                {% endfor %}
+            {% endfor %}
+
+            <!-- Virtio balloon for dynamic memory management -->
+            <memballoon model="virtio">
+                <stats period="5"/>
+            </memballoon>
+
+            <!-- Serial console -->
+            <console type="pty">
+                <target type="serial" port="0"/>
+            </console>
+            <serial type="pty">
+                <target port="0"/>
+            </serial>
+
+            <!-- QEMU guest agent channel -->
+            <channel type="unix">
+                <target type="virtio" name="org.qemu.guest_agent.0"/>
+            </channel>
+
+            <!-- Virtio vsock for vchan-socket transport -->
+            <vsock model="virtio">
+                <cid auto="yes"/>
+            </vsock>
+
+            <!-- Virtio RNG for guest entropy -->
+            <rng model="virtio">
+                <backend model="random">/dev/urandom</backend>
+            </rng>
+
+            <!-- Input devices -->
+            <input type="tablet" bus="virtio"/>
+            <input type="keyboard" bus="virtio"/>
+
+            {% if vm.features.check_with_template('video-model', 'virtio') != 'none' %}
+                <video>
+                    <model type="{{ vm.features.check_with_template('video-model', 'virtio') }}"/>
+                </video>
+            {% endif %}
+
+            {% if vm.features.check_with_template('audio-model', False) %}
+                <sound model="{{ vm.features.check_with_template('audio-model', False) }}"/>
+            {% endif %}
+
+        {% endblock %}
+    </devices>
+
+    <!-- Security: sVirt/SELinux confinement -->
+    <seclabel type='dynamic' model='dac' relabel='yes'/>
+</domain>
+
+<!-- vim: set ft=jinja ts=4 sts=4 sw=4 et tw=80: -->
