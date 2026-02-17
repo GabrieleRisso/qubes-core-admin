@@ -1,0 +1,12 @@
+<interface type="ethernet">
+    <mac address="{{ vm.mac }}" />
+    <model type="virtio"/>
+    <ip address="{{ vm.ip }}" />
+{% if vm.ip6 %}
+    <ip address="{{ vm.ip6 }}" family='ipv6' />
+{% endif %}
+    <target dev="vif{{ vm.xid }}.0"/>
+    <script path="/etc/qubes/kvm/vif-route-qubes"/>
+</interface>
+
+{# vim: set ft=jinja ts=4 sts=4 sw=4 et : #}

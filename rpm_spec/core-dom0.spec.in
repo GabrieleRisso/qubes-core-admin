@@ -56,7 +56,9 @@ BuildRequires:	python3-lxml
 BuildRequires:	libvirt-python3
 BuildRequires:	python3-dbus
 BuildRequires:	python3-PyYAML
+%if "x%{?backend_vmm}" != "xkvm"
 BuildRequires:  python3-xen
+%endif
 
 Requires(post): systemd-units
 Requires(preun): systemd-units
@@ -70,7 +72,9 @@ Requires:       python3-lxml
 Requires:       python3-qubesdb
 Requires:       python3-setuptools
 Requires:       python3-PyYAML
+%if "x%{?backend_vmm}" != "xkvm"
 Requires:       python3-xen
+%endif
 Requires:       libvirt-python3
 
 Requires:       pciutils
@@ -94,6 +98,11 @@ Requires:       xen-hvm
 Requires:       xen-hvm-stubdom-linux >= 4.2.12
 Requires:       xen-hvm-stubdom-linux-full >= 4.2.13
 Requires:       libvirt-daemon-xen >= 1000:8.9.0-7
+%endif
+%if "x%{?backend_vmm}" == "xkvm"
+Requires:       qemu-kvm
+Requires:       libvirt-daemon-kvm
+Requires:       qubes-libvchan-socket
 %endif
 Requires:       cronie
 Requires:       scrypt

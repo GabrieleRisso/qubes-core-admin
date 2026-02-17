@@ -26,9 +26,49 @@
 
 """Constants which can be configured in one place"""
 
+import os
 import os.path
 
 from typing import TypedDict, Dict
+
+
+def detect_hypervisor() -> str:
+    """Detect the active hypervisor: 'xen' or 'kvm'.
+
+    Checks (in order):
+      1. QUBES_BACKEND_VMM environment variable (override)
+      2. /sys/hypervisor/type == 'xen'
+      3. Presence of virtio bus devices -> 'kvm'
+      4. Default: 'xen'
+    """
+    env_vmm = os.environ.get("QUBES_BACKEND_VMM", "").lower()
+    if env_vmm in ("xen", "kvm"):
+        return env_vmm
+
+    try:
+        with open("/sys/hypervisor/type", "r") as f:
+            if f.read().strip() == "xen":
+                return "xen"
+    except (FileNotFoundError, PermissionError, OSError):
+        pass
+
+    try:
+        with open("/sys/devices/virtual/dmi/id/sys_vendor", "r") as f:
+            vendor = f.read().strip()
+            if vendor in ("QEMU", "Red Hat", "Amazon EC2"):
+                return "kvm"
+    except (FileNotFoundError, PermissionError, OSError):
+        pass
+
+    if os.path.isdir("/sys/bus/virtio/devices"):
+        if os.listdir("/sys/bus/virtio/devices"):
+            return "kvm"
+
+    return "xen"
+
+
+#: The detected backend VMM for this installation
+backend_vmm: str = detect_hypervisor()
 
 
 class PoolConfig(TypedDict, total=False):
@@ -68,12 +108,17 @@ system_path = {
 }
 
 defaults: Defaults = {
-    "libvirt_uri": "xen:///",
+    "libvirt_uri": "qemu:///system" if backend_vmm == "kvm" else "xen:///",
     "memory": 400,
     "hvm_memory": 400,
     "kernelopts": "swiotlb=2048",
     "kernelopts_pcidevs": "",
     "kernelopts_common": (
+        "root=/dev/mapper/dmroot ro nomodeset console=ttyS0 "
+        "rd_NO_PLYMOUTH rd.plymouth.enable=0 plymouth.enable=0 "
+    )
+    if backend_vmm == "kvm"
+    else (
         "root=/dev/mapper/dmroot ro nomodeset console=hvc0 "
         "rd_NO_PLYMOUTH rd.plymouth.enable=0 plymouth.enable=0 "
     ),

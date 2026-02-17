@@ -551,12 +551,15 @@ class LocalVM(BaseVM):
         def bug(msg, *args):
             raise AssertionError(msg % args if args else msg)
 
+        vmm = qubes.config.backend_vmm
         domain_config = self.app.env.select_template(
             [
-                "libvirt/xen/by-name/{}.xml".format(self.name),
-                "libvirt/xen-user.xml",
-                "libvirt/xen-dist.xml",
-                "libvirt/xen.xml",
+                "libvirt/{vmm}/by-name/{name}.xml".format(
+                    vmm=vmm, name=self.name
+                ),
+                "libvirt/{}-user.xml".format(vmm),
+                "libvirt/{}-dist.xml".format(vmm),
+                "libvirt/{}.xml".format(vmm),
             ]
         ).render(vm=self, bug=bug)
         return domain_config

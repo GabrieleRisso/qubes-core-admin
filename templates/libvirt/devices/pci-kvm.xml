@@ -1,0 +1,16 @@
+<hostdev type="pci" mode="subsystem" managed="yes"
+{% if options.get('no-strict-reset', False) %}
+ nostrictreset="yes"
+{% endif %}
+>
+    <driver name="vfio"/>
+    <source>
+        <address
+            domain="0x{{ device.segment }}"
+            bus="0x{{ device.bus }}"
+            slot="0x{{ device.device }}"
+            function="0x{{ device.function }}" />
+    </source>
+</hostdev>
+
+{# vim: set ft=jinja ts=4 sts=4 sw=4 et : #}

@@ -2806,6 +2806,8 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         self.untrusted_qdb.write("/name", self.name)
         self.untrusted_qdb.write("/type", self.__class__.__name__)
         self.untrusted_qdb.write("/default-user", self.get_default_user())
+        # Domain ID for vchan-socket addressing (KVM and Xen compatible)
+        self.untrusted_qdb.write("/qubes-domain-id", str(self.xid))
         self.untrusted_qdb.write("/qubes-vm-updateable", str(self.updateable))
         self.untrusted_qdb.write(
             "/qubes-vm-persistence", "full" if self.updateable else "rw-only"
