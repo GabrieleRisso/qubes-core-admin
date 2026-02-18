@@ -122,7 +122,12 @@
 
             {% block network %}
                 {% if vm.netvm %}
-                    {% include 'libvirt/devices/net-kvm.xml' with context %}
+                    {% if vm.netvm.features.check_with_template('net-backend', '') == 'vhost-user' %}
+                        {% set vhost_socket_path = '/var/run/qubes/vhost/' ~ vm.netvm.name ~ '-to-' ~ vm.name ~ '.sock' %}
+                        {% include 'libvirt/devices/net-vhost-kvm.xml' with context %}
+                    {% else %}
+                        {% include 'libvirt/devices/net-kvm.xml' with context %}
+                    {% endif %}
                 {% endif %}
             {% endblock %}
 
@@ -151,6 +156,12 @@
             <!-- QEMU guest agent channel -->
             <channel type="unix">
                 <target type="virtio" name="org.qemu.guest_agent.0"/>
+            </channel>
+
+            <!-- QubesDB config injection channel (virtio-serial) -->
+            <channel type="unix">
+                <source mode="bind" path="/var/run/qubes/qubesdb.{{ vm.name }}.sock"/>
+                <target type="virtio" name="org.qubes-os.qubesdb"/>
             </channel>
 
             <!-- Virtio vsock for vchan-socket transport -->

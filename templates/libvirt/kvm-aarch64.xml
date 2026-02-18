@@ -147,6 +147,12 @@
                 <target type="virtio" name="org.qemu.guest_agent.0"/>
             </channel>
 
+            <!-- QubesDB config injection channel (virtio-serial) -->
+            <channel type="unix">
+                <source mode="bind" path="/var/run/qubes/qubesdb.{{ vm.name }}.sock"/>
+                <target type="virtio" name="org.qubes-os.qubesdb"/>
+            </channel>
+
             <!-- Virtio vsock for vchan-socket transport -->
             <vsock model="virtio">
                 <cid auto="yes"/>

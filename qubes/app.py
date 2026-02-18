@@ -228,9 +228,8 @@ class VMMConnection:
         This property is available only when running on Xen.
         """
 
-        # XXX what about the case when we run under KVM,
-        # but xen modules are importable?
-        if "xen.lowlevel.xs" not in sys.modules:
+        if qubes.config.backend_vmm != "xen" or \
+                "xen.lowlevel.xs" not in sys.modules:
             raise AttributeError(
                 "xs object is available under Xen hypervisor only"
             )
@@ -245,9 +244,8 @@ class VMMConnection:
         This property is available only when running on Xen.
         """
 
-        # XXX what about the case when we run under KVM,
-        # but xen modules are importable?
-        if "xen.lowlevel.xc" not in sys.modules:
+        if qubes.config.backend_vmm != "xen" or \
+                "xen.lowlevel.xc" not in sys.modules:
             raise AttributeError(
                 "xc object is available under Xen hypervisor only"
             )
@@ -299,7 +297,7 @@ class QubesHost:
         )
         with suppress(NotImplementedError):
             self.app.log.debug(
-                "QubesHost: xen_free_memory={}".format(
+                "QubesHost: free_memory={}".format(
                     self.get_free_xen_memory()
                 )
             )
@@ -345,26 +343,54 @@ class QubesHost:
         return self._cpu_family, self._cpu_model
 
     def get_free_xen_memory(self):
-        """Get free memory from Xen's physinfo.
+        """Get free memory from the hypervisor.
 
-        :raises NotImplementedError: when not under Xen
+        On Xen, uses xc.physinfo(). On KVM, uses libvirt getFreeMemory().
+
+        :raises NotImplementedError: when neither Xen nor libvirt available
         """
-        try:
-            self._physinfo = self.app.vmm.xc.physinfo()
-        except AttributeError:
-            raise NotImplementedError("This function requires Xen hypervisor")
-        return int(self._physinfo["free_memory"])
-
-    def is_iommu_supported(self):
-        """Check if IOMMU is supported on this platform"""
-        if self._physinfo is None:
+        if qubes.config.backend_vmm == "xen":
             try:
                 self._physinfo = self.app.vmm.xc.physinfo()
             except AttributeError:
                 raise NotImplementedError(
                     "This function requires Xen hypervisor"
                 )
-        return "hvm_directio" in self._physinfo["virt_caps"]
+            return int(self._physinfo["free_memory"])
+
+        # KVM: use libvirt to get free host memory (bytes -> kB)
+        try:
+            free_bytes = self.app.vmm.libvirt_conn.getFreeMemory()
+            return int(free_bytes // 1024)
+        except libvirt.libvirtError:
+            raise NotImplementedError(
+                "Cannot determine free memory via libvirt"
+            )
+
+    def is_iommu_supported(self):
+        """Check if IOMMU is supported on this platform"""
+        if qubes.config.backend_vmm == "xen":
+            if self._physinfo is None:
+                try:
+                    self._physinfo = self.app.vmm.xc.physinfo()
+                except AttributeError:
+                    raise NotImplementedError(
+                        "This function requires Xen hypervisor"
+                    )
+            return "hvm_directio" in self._physinfo["virt_caps"]
+
+        # KVM: check for IOMMU via sysfs
+        import pathlib as _pl
+
+        iommu_class = _pl.Path("/sys/class/iommu")
+        if iommu_class.is_dir() and any(iommu_class.iterdir()):
+            return True
+
+        iommu_groups = _pl.Path("/sys/kernel/iommu_groups")
+        if iommu_groups.is_dir() and any(iommu_groups.iterdir()):
+            return True
+
+        return False
 
     def get_vm_stats(self, previous_time=None, previous=None, only_vm=None):
         """Measure cpu usage for all domains at once.
@@ -379,18 +405,11 @@ class QubesHost:
          - cpu_usage - CPU usage in % (normalized to number of vcpus)
          - memory_kb - current memory assigned, in kb
 
-        This function requires Xen hypervisor.
-
-        ..warning:
-
-           This function may return info about implementation-specific VMs,
-           like stubdomains for HVM
-
         :param previous: previous measurement
         :param previous_time: time of previous measurement
         :param only_vm: get measurements only for this VM
 
-        :raises NotImplementedError: when not under Xen
+        :raises NotImplementedError: when hypervisor API unavailable
         """
 
         if (previous_time is None) != (previous is None):
@@ -403,34 +422,92 @@ class QubesHost:
 
         current_time = time.time()
         current = {}
+
+        if qubes.config.backend_vmm == "xen":
+            try:
+                if only_vm:
+                    xid = only_vm.xid
+                    if xid < 0:
+                        raise qubes.exc.QubesVMNotRunningError(only_vm)
+                    info = self.app.vmm.xc.domain_getinfo(xid, 1)
+                    if info[0]["domid"] != xid:
+                        raise qubes.exc.QubesVMNotRunningError(only_vm)
+                else:
+                    info = self.app.vmm.xc.domain_getinfo(0, 1024)
+            except AttributeError:
+                raise NotImplementedError(
+                    "This function requires Xen hypervisor"
+                )
+            for vm in info:
+                domid = vm["domid"]
+                current[domid] = {}
+                current[domid]["memory_kb"] = vm["mem_kb"]
+                current[domid]["cpu_time"] = round(vm["cpu_time"])
+                vcpus = max(vm["online_vcpus"], 1)
+                if domid in previous:
+                    current[domid]["cpu_usage_raw"] = round(
+                        (
+                            current[domid]["cpu_time"]
+                            - previous[domid]["cpu_time"]
+                        )
+                        / 1000**3
+                        * 100
+                        / (current_time - previous_time)
+                    )
+                    if current[domid]["cpu_usage_raw"] < 0:
+                        current[domid]["cpu_usage_raw"] = 0
+                else:
+                    current[domid]["cpu_usage_raw"] = 0
+                current[domid]["cpu_usage"] = round(
+                    current[domid]["cpu_usage_raw"] / vcpus
+                )
+            return current_time, current
+
+        # KVM: use libvirt getAllDomainStats for CPU and memory info
         try:
+            flags = 0
             if only_vm:
-                xid = only_vm.xid
-                if xid < 0:
+                if only_vm.xid < 0:
                     raise qubes.exc.QubesVMNotRunningError(only_vm)
-                info = self.app.vmm.xc.domain_getinfo(xid, 1)
-                if info[0]["domid"] != xid:
-                    raise qubes.exc.QubesVMNotRunningError(only_vm)
+                stats = self.app.vmm.libvirt_conn.domainListGetStats(
+                    [only_vm.libvirt_domain],
+                    libvirt.VIR_DOMAIN_STATS_CPU_TOTAL
+                    | libvirt.VIR_DOMAIN_STATS_BALLOON,
+                    flags,
+                )
             else:
-                info = self.app.vmm.xc.domain_getinfo(0, 1024)
-        except AttributeError:
-            raise NotImplementedError("This function requires Xen hypervisor")
-        # TODO: add stubdomain stats to actual VMs
-        for vm in info:
-            domid = vm["domid"]
-            current[domid] = {}
-            current[domid]["memory_kb"] = vm["mem_kb"]
-            current[domid]["cpu_time"] = round(vm["cpu_time"])
-            vcpus = max(vm["online_vcpus"], 1)
+                stats = self.app.vmm.libvirt_conn.getAllDomainStats(
+                    libvirt.VIR_DOMAIN_STATS_CPU_TOTAL
+                    | libvirt.VIR_DOMAIN_STATS_BALLOON,
+                    flags
+                    | libvirt.VIR_CONNECT_GET_ALL_DOMAINS_STATS_RUNNING,
+                )
+        except (libvirt.libvirtError, AttributeError):
+            raise NotImplementedError(
+                "Cannot get domain stats via libvirt"
+            )
+
+        for dom, raw in stats:
+            domid = dom.ID()
+            if domid < 0:
+                continue
+            cpu_time_ns = raw.get("cpu.time", 0)
+            memory_kb = raw.get("balloon.current", 0)
+            vcpus = max(raw.get("vcpu.current", 1), 1)
+
+            current[domid] = {
+                "memory_kb": memory_kb,
+                "cpu_time": round(cpu_time_ns),
+            }
             if domid in previous:
                 current[domid]["cpu_usage_raw"] = round(
-                    (current[domid]["cpu_time"] - previous[domid]["cpu_time"])
+                    (current[domid]["cpu_time"]
+                     - previous[domid]["cpu_time"])
                     / 1000**3
                     * 100
-                    / (current_time - previous_time)
+                    / max(current_time - previous_time, 0.001)
                 )
                 if current[domid]["cpu_usage_raw"] < 0:
-                    # VM has been rebooted
                     current[domid]["cpu_usage_raw"] = 0
             else:
                 current[domid]["cpu_usage_raw"] = 0

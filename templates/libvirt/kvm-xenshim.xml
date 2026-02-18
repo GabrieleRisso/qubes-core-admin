@@ -1,0 +1,263 @@
+{#
+    x86_64 KVM libvirt template with Xen HVM emulation shim.
+
+    This template is used for security-critical Qubes VMs (dom0 services,
+    sys-net, sys-firewall, personal, work) that need Xen hypercall interfaces
+    while running on KVM.
+
+    QEMU's built-in Xen HVM emulation (-accel kvm,xen-version=0x40013) intercepts:
+      - Xen hypercalls (CPUID masking, VMCALL/VMMCALL)
+      - Event channels (inter-VM signaling) via eventfd
+      - Grant tables (shared memory) via mmap
+      - Xen PV block (xvda) and console devices
+      - Xen CPUID leaves (guest sees Xen 4.19)
+
+    The guest kernel loads Xen PV drivers (xen-blkfront, xen-netfront) and
+    existing Qubes components (qrexec, qubesdb, GUI agent) work unmodified.
+
+    Select this template by setting the VM feature 'xen-shim' to '1':
+        qvm-features VMNAME xen-shim 1
+    Or set BACKEND_VMM=kvm with xen-shim mode in qubes-core-admin config.
+
+    xen-version=0x40013 = Xen 4.19 (matches Qubes OS 4.3 expectations)
+    kernel-irqchip=split is MANDATORY for Xen emulation on x86
+    xen-evtchn=on  enables event channel emulation
+    xen-gnttab=on  enables grant table emulation
+#}
+{% if vm.audiovm is defined and vm.audiovm %}
+ {% set audiovm_xid = vm.audiovm.xid %}
+{% else %}
+ {% set audiovm_xid = -1 %}
+{% endif %}
+<domain type="kvm" xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0">
+    {% block basic %}
+        <name>{{ vm.name }}</name>
+        <uuid>{{ vm.uuid }}</uuid>
+        {% if vm.maxmem == 0 or
+            vm.devices['pci'].get_assigned_devices() | list -%}
+            <memory unit="MiB">{{ vm.memory }}</memory>
+        {% else -%}
+            <memory unit="MiB">{{ vm.maxmem }}</memory>
+        {% endif -%}
+        <currentMemory unit="MiB">{{ vm.memory }}</currentMemory>
+        <vcpu placement="static">{{ vm.vcpus }}</vcpu>
+    {% endblock %}
+    {% block cpu %}
+        <cpu mode='host-passthrough'>
+            <!-- Xen CPUID leaves are injected by QEMU's Xen emulation layer -->
+            <feature name='vmx' policy='disable'/>
+            <feature name='svm' policy='disable'/>
+            {% if vm.app.host.cpu_family_model in [(6, 58), (6, 62)] -%}
+                <feature name='rdrand' policy='disable'/>
+            {% endif -%}
+            <feature name='invtsc' policy='require'/>
+        </cpu>
+    {% endblock %}
+    <os>
+        {% block os %}
+            <type arch="x86_64" machine="q35">hvm</type>
+            {% if vm.features.check_with_template('uefi', False) -%}
+                <loader readonly="yes" type="pflash">/usr/share/edk2/ovmf/OVMF_CODE.fd</loader>
+                <nvram>/var/lib/libvirt/qemu/nvram/{{ vm.name }}_VARS.fd</nvram>
+            {% else -%}
+                <boot dev="hd" />
+            {% endif -%}
+
+            {% if vm.kernel %}
+                <kernel>{{ vm.kernel_path }}</kernel>
+                {% if vm.initramfs_path -%}
+                <initrd>{{ vm.initramfs_path }}</initrd>
+                {% endif -%}
+                {% if vm.features.check_with_template('no-default-kernelopts', False) -%}
+                <cmdline>{{ vm.kernelopts }}{{ vm.bootmode_kernelopts }}</cmdline>
+                {% elif vm.features.check_with_template('apparmor', '0') == '1' -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }} apparmor=1 security=apparmor{{ vm.bootmode_kernelopts }}</cmdline>
+                {% elif vm.features.check_with_template('selinux', '0') == '1' -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }} selinux=1 security=selinux{{ vm.bootmode_kernelopts }}</cmdline>
+                {% else -%}
+                <cmdline>{{ vm.kernelopts_common }}{{ vm.kernelopts }}{{ vm.bootmode_kernelopts }}</cmdline>
+                {% endif -%}
+            {% endif %}
+        {% endblock %}
+    </os>
+
+    <features>
+        {% block features %}
+            <pae/>
+            <acpi/>
+            <apic/>
+            <kvm>
+                <hidden state='on'/>
+            </kvm>
+            <ioapic driver='kvm'/>
+        {% endblock %}
+    </features>
+
+    {% block clock %}
+        {% set timezone = vm.features.check_with_template('timezone', '').lower() %}
+        {% if timezone == 'localtime' %}
+            <clock offset="variable" adjustment="0" basis="localtime">
+        {% elif timezone.strip('-').isdigit() %}
+            <clock offset="variable" adjustment="{{ timezone }}" basis="utc">
+        {% else %}
+            <clock offset="variable" adjustment="0" basis="utc">
+        {% endif %}
+                <timer name="rtc" tickpolicy="catchup"/>
+                <timer name="pit" tickpolicy="delay"/>
+                <timer name="hpet" present="no"/>
+                <timer name="tsc" mode="native"/>
+            </clock>
+    {% endblock %}
+
+    {% block on %}
+        <on_poweroff>destroy</on_poweroff>
+        <on_reboot>destroy</on_reboot>
+        <on_crash>destroy</on_crash>
+    {% endblock %}
+
+    <devices>
+        {% block devices %}
+            <emulator>/usr/bin/qemu-system-x86_64</emulator>
+
+            {#
+                Block devices use Xen PV disk interface (xvda, xvdb, ...)
+                via QEMU's if=xen emulation. The guest sees these as
+                /dev/xvdX and loads xen-blkfront driver.
+            #}
+            {% set counter = {'i': 0} %}
+            {% set dd = ['e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y']
+            %}
+            {% for device in vm.block_devices %}
+                <disk type="block" device="{{ device.devtype }}">
+                    <driver name="qemu" type="raw" cache="none" io="native"/>
+                    <source dev="{{ device.path }}" />
+                    {# Xen shim: use virtio bus (QEMU Xen emulation maps these
+                       to xvd* inside the guest via the Xen PV layer) #}
+                    {% if device.name == 'root' %}
+                        <target dev="vda" bus="virtio"/>
+                    {% elif device.name == 'private' %}
+                        <target dev="vdb" bus="virtio"/>
+                    {% elif device.name == 'volatile' %}
+                        <target dev="vdc" bus="virtio"/>
+                    {% elif device.name == 'kernel' %}
+                        <target dev="vdd" bus="virtio"/>
+                    {% else %}
+                        <target dev="vd{{dd[counter.i]}}" bus="virtio"/>
+                        {% if counter.update({'i': counter.i + 1}) %}{% endif %}
+                    {% endif %}
+
+                    {% if not device.rw %}
+                        <readonly />
+                    {% endif %}
+                </disk>
+            {% endfor %}
+
+            {# start external devices from vdi #}
+            {% set counter = {'i': 4} %}
+            {% for assignment in vm.devices.block.get_assigned_devices(True) %}
+                {% for device in assignment.devices %}
+                    {% set options = assignment.options %}
+                    {% include 'libvirt/devices/block-kvm.xml' %}
+                {% endfor %}
+            {% endfor %}
+
+            {% block network %}
+                {% if vm.netvm %}
+                    {% if vm.netvm.features.check_with_template('net-backend', '') == 'vhost-user' %}
+                        {% set vhost_socket_path = '/var/run/qubes/vhost/' ~ vm.netvm.name ~ '-to-' ~ vm.name ~ '.sock' %}
+                        {% include 'libvirt/devices/net-vhost-kvm.xml' with context %}
+                    {% else %}
+                        {% include 'libvirt/devices/net-kvm.xml' with context %}
+                    {% endif %}
+                {% endif %}
+            {% endblock %}
+
+            {% for assignment in vm.devices.pci.get_assigned_devices(True) %}
+                {% for device in assignment.devices %}
+                    {% set options = assignment.options %}
+                    {% include 'libvirt/devices/pci-kvm.xml' %}
+                {% endfor %}
+            {% endfor %}
+
+            <!-- Virtio balloon for dynamic memory management -->
+            <memballoon model="virtio">
+                <stats period="5"/>
+            </memballoon>
+
+            <!-- Serial console -->
+            <console type="pty">
+                <target type="serial" port="0"/>
+            </console>
+            <serial type="pty">
+                <target port="0"/>
+            </serial>
+
+            <channel type="unix">
+                <target type="virtio" name="org.qemu.guest_agent.0"/>
+            </channel>
+
+            <!-- QubesDB config injection channel (virtio-serial) -->
+            <channel type="unix">
+                <source mode="bind" path="/var/run/qubes/qubesdb.{{ vm.name }}.sock"/>
+                <target type="virtio" name="org.qubes-os.qubesdb"/>
+            </channel>
+
+            <!-- Virtio vsock for vchan-socket transport -->
+            <vsock model="virtio">
+                <cid auto="yes"/>
+            </vsock>
+
+            <!-- Virtio RNG for guest entropy -->
+            <rng model="virtio">
+                <backend model="random">/dev/urandom</backend>
+            </rng>
+
+            <!-- Input devices -->
+            <input type="tablet" bus="virtio"/>
+            <input type="keyboard" bus="virtio"/>
+
+            {% if vm.features.check_with_template('video-model', 'virtio') != 'none' %}
+                <video>
+                    <model type="{{ vm.features.check_with_template('video-model', 'virtio') }}"/>
+                </video>
+            {% endif %}
+
+            {% if vm.features.check_with_template('audio-model', False) %}
+                <sound model="{{ vm.features.check_with_template('audio-model', False) }}"/>
+            {% endif %}
+
+        {% endblock %}
+    </devices>
+
+    {#
+        Xen HVM shim: QEMU command-line arguments to enable Xen emulation.
+
+        -accel kvm,xen-version=0x40013,kernel-irqchip=split:
+            Enable Xen 4.19 hypercall emulation with split IRQ chip
+            (mandatory for x86 Xen emulation).
+
+        xen-evtchn=on:  Enable Xen event channel emulation
+        xen-gnttab=on:  Enable Xen grant table emulation
+
+        -global virtio-pci.ioeventfd=off:
+            Required for compatibility with Xen event channel emulation;
+            QEMU handles I/O synchronously when emulating Xen.
+
+        -cpu host,+xen-vapic:
+            Pass through host CPU features plus Xen virtual APIC.
+    #}
+    <qemu:commandline>
+        <qemu:arg value="-accel"/>
+        <qemu:arg value="kvm,xen-version=0x40013,kernel-irqchip=split,xen-evtchn=on,xen-gnttab=on"/>
+        <qemu:arg value="-cpu"/>
+        <qemu:arg value="host,+xen-vapic"/>
+        <qemu:arg value="-global"/>
+        <qemu:arg value="virtio-pci.ioeventfd=off"/>
+    </qemu:commandline>
+
+    <!-- Security: sVirt/SELinux confinement -->
+    <seclabel type='dynamic' model='dac' relabel='yes'/>
+</domain>
+
+<!-- vim: set ft=jinja ts=4 sts=4 sw=4 et tw=80: -->

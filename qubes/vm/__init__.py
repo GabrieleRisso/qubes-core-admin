@@ -550,11 +550,19 @@ class LocalVM(BaseVM):
 
         Template search order (first match wins):
           1. libvirt/{vmm}/by-name/{name}.xml  (per-VM override)
-          2. libvirt/{vmm}-{arch}-user.xml     (arch-specific user override)
-          3. libvirt/{vmm}-{arch}.xml          (arch-specific template)
-          4. libvirt/{vmm}-user.xml            (user override)
-          5. libvirt/{vmm}-dist.xml            (distro override)
-          6. libvirt/{vmm}.xml                 (default)
+          2. libvirt/{vmm}-{arch}-xenshim.xml  (xen-shim, arch-specific)
+          2b.libvirt/{vmm}-xenshim.xml         (xen-shim, generic)
+          3. libvirt/{vmm}-{arch}-user.xml     (arch-specific user override)
+          4. libvirt/{vmm}-{arch}.xml          (arch-specific template)
+          5. libvirt/{vmm}-user.xml            (user override)
+          6. libvirt/{vmm}-dist.xml            (distro override)
+          7. libvirt/{vmm}.xml                 (default)
+
+        When the VM feature 'xen-shim' is set to '1' and backend is 'kvm',
+        the xen-shim templates are inserted into the search order. These
+        templates add QEMU command-line arguments to enable Xen HVM
+        emulation on top of KVM, allowing Xen-expecting guest kernels
+        (and Qubes agents) to run unmodified.
         """
 
         def bug(msg, *args):
@@ -562,17 +570,37 @@ class LocalVM(BaseVM):
 
         vmm = qubes.config.backend_vmm
         arch = qubes.config.host_arch
-        domain_config = self.app.env.select_template(
+
+        candidates = [
+            "libvirt/{vmm}/by-name/{name}.xml".format(
+                vmm=vmm, name=self.name
+            ),
+        ]
+
+        xen_shim = (
+            vmm == "kvm"
+            and self.features.check_with_template("xen-shim", False)
+        )
+        if xen_shim:
+            candidates.append(
+                "libvirt/{}-{}-xenshim.xml".format(vmm, arch)
+            )
+            candidates.append(
+                "libvirt/{}-xenshim.xml".format(vmm)
+            )
+
+        candidates.extend(
             [
-                "libvirt/{vmm}/by-name/{name}.xml".format(
-                    vmm=vmm, name=self.name
-                ),
                 "libvirt/{}-{}-user.xml".format(vmm, arch),
                 "libvirt/{}-{}.xml".format(vmm, arch),
                 "libvirt/{}-user.xml".format(vmm),
                 "libvirt/{}-dist.xml".format(vmm),
                 "libvirt/{}.xml".format(vmm),
             ]
+        )
+
+        domain_config = self.app.env.select_template(
+            candidates
         ).render(vm=self, bug=bug)
         return domain_config
 

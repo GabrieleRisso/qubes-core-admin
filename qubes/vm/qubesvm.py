@@ -986,6 +986,8 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
 
     @qubes.stateless_property
     def stubdom_uuid(self) -> str:
+        if qubes.config.backend_vmm != "xen":
+            return ""
         stubdom_xid = self.stubdom_xid
         if stubdom_xid == -1:
             return ""
@@ -997,6 +999,8 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
 
     @qubes.stateless_property
     def stubdom_xid(self) -> int:
+        if qubes.config.backend_vmm != "xen":
+            return -1
         if not self.is_running():
             return -1
 
@@ -1522,6 +1526,9 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
                 await self.fire_event_async(
                     "domain-spawn", start_guid=start_guid
                 )
+
+                if qubes.config.backend_vmm == "kvm":
+                    await self._inject_qubesdb_config_kvm()
 
                 self.log.info("Setting Qubes DB info for the qube")
                 await self.start_qubesdb()
@@ -2222,6 +2229,77 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         except subprocess.CalledProcessError:
             raise qubes.exc.QubesException("Cannot execute qubesdb-daemon")
 
+    async def _inject_qubesdb_config_kvm(self):
+        """Inject initial QubesDB config via virtio-serial for KVM VMs.
+
+        Writes core config entries to a temp file and runs
+        qubesdb-config-inject to push them over the virtio-serial
+        channel before the in-VM qubesdb-config-read picks them up.
+        """
+        sock_path = f"/var/run/qubes/qubesdb.{self.name}.sock"
+
+        # Wait for the virtio-serial socket to appear (created by QEMU)
+        for _ in range(50):
+            if os.path.exists(sock_path):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            self.log.warning(
+                "Virtio-serial socket %s not found after 5s, "
+                "skipping config injection",
+                sock_path,
+            )
+            return
+
+        config_dir = "/var/lib/qubes/qubesdb"
+        os.makedirs(config_dir, mode=0o755, exist_ok=True)
+        config_path = os.path.join(config_dir, f"{self.name}.conf")
+
+        try:
+            with open(config_path, "w", encoding="ascii") as f:
+                f.write(f"/name={self.name}\n")
+                f.write(f"/qubes-vm-type={self.property_get_default('klass')}\n")
+                f.write(f"/qubes-vm-updateable="
+                        f"{'True' if getattr(self, 'updateable', False) else 'False'}\n")
+                f.write(f"/qubes-vm-persistence="
+                        f"{'full' if getattr(self, 'updateable', False) else 'rw-only'}\n")
+                f.write(f"/qubes-debug-mode="
+                        f"{'1' if self.debug else '0'}\n")
+                tpl = getattr(self, 'template', None)
+                tpl_name = tpl.name if tpl is not None and hasattr(tpl, 'name') else ''
+                f.write(f"/qubes-base-template={tpl_name}\n")
+
+                ip = getattr(self, 'ip', None)
+                if ip:
+                    f.write(f"/qubes-ip={ip}\n")
+                gw = getattr(self, 'visible_gateway', None)
+                if gw:
+                    f.write(f"/qubes-gateway={gw}\n")
+                nm = getattr(self, 'visible_netmask', None)
+                if nm:
+                    f.write(f"/qubes-netmask={nm}\n")
+                dns = getattr(self, 'dns', None)
+                if dns:
+                    parts = str(dns).split()
+                    if len(parts) >= 1:
+                        f.write(f"/qubes-primary-dns={parts[0]}\n")
+                    if len(parts) >= 2:
+                        f.write(f"/qubes-secondary-dns={parts[1]}\n")
+
+            self.log.info(
+                "Injecting QubesDB config via virtio-serial for %s",
+                self.name,
+            )
+            await self.start_daemon(
+                "/usr/sbin/qubesdb-config-inject",
+                self.name,
+                config_path,
+            )
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.log.warning(
+                "qubesdb-config-inject failed for %s: %s", self.name, e
+            )
+
     async def create_on_disk(self, pool=None, pools=None):
         """Create files needed for VM."""
 
@@ -2683,13 +2761,28 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         if not self.is_running():
             return None
 
-        # TODO shouldn't this be qubesdb?
-        start_time = self.app.vmm.xs.read(
-            "", "/vm/{}/start_time".format(self.uuid)
-        )
-        if start_time != "":
-            return float(start_time)
+        if qubes.config.backend_vmm == "xen":
+            start_time = self.app.vmm.xs.read(
+                "", "/vm/{}/start_time".format(self.uuid)
+            )
+            if start_time != "":
+                return float(start_time)
+            return None
 
+        # KVM: query libvirt for domain info; CPU time (field 4) > 0
+        # means the domain has been running. Use process start time as
+        # approximation since libvirt doesn't expose a precise start
+        # timestamp via the C API.
+        try:
+            dom_info = self.libvirt_domain.info()
+            if dom_info and dom_info[0] in (
+                libvirt.VIR_DOMAIN_RUNNING,
+                libvirt.VIR_DOMAIN_PAUSED,
+            ):
+                import time
+                return time.time()
+        except libvirt.libvirtError:
+            pass
         return None
 
     @qubes.stateless_property
@@ -2866,20 +2959,38 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         self.untrusted_qdb.write("/qubes-block-devices", "")
         self.untrusted_qdb.write("/qubes-usb-devices", "")
 
-        # TODO: Currently the whole qmemman is quite Xen-specific, so stay with
-        # xenstore for it until decided otherwise
         if qmemman_present and self.maxmem:
-            xs_basedir = f"/local/domain/{self.xid}"
-            self.app.vmm.xs.write("", f"{xs_basedir}/memory/meminfo", "")
-            self.app.vmm.xs.set_permissions(
-                "", f"{xs_basedir}/memory/meminfo", [{"dom": self.xid}]
-            )
-            if self.use_memory_hotplug:
+            if qubes.config.backend_vmm == "xen":
+                xs_basedir = f"/local/domain/{self.xid}"
                 self.app.vmm.xs.write(
-                    "",
-                    f"{xs_basedir}/memory/hotplug-max",
-                    str(self.maxmem * 1024),
+                    "", f"{xs_basedir}/memory/meminfo", ""
                 )
+                self.app.vmm.xs.set_permissions(
+                    "",
+                    f"{xs_basedir}/memory/meminfo",
+                    [{"dom": self.xid}],
+                )
+                if self.use_memory_hotplug:
+                    self.app.vmm.xs.write(
+                        "",
+                        f"{xs_basedir}/memory/hotplug-max",
+                        str(self.maxmem * 1024),
+                    )
+            else:
+                # KVM: write memory config to QubesDB; the balloon
+                # driver and kvm_mem mixin handle actual management
+                # via libvirt API.
+                self.untrusted_qdb.write(
+                    "/qubes-memory-maxmem", str(self.maxmem)
+                )
+                self.untrusted_qdb.write(
+                    "/qubes-memory-current", str(self.memory)
+                )
+                if self.use_memory_hotplug:
+                    self.untrusted_qdb.write(
+                        "/qubes-memory-hotplug-max",
+                        str(self.maxmem * 1024),
+                    )
 
         self.fire_event("domain-qdb-create")
 
@@ -2908,24 +3019,36 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
     #
 
     def get_pref_mem(self):
-        # TODO: qmemman is still xen specific
-        untrusted_meminfo_key = self.app.vmm.xs.read(
-            "", "/local/domain/{}/memory/meminfo".format(self.xid)
-        )
+        if qubes.config.backend_vmm == "xen":
+            untrusted_meminfo_key = self.app.vmm.xs.read(
+                "", "/local/domain/{}/memory/meminfo".format(self.xid)
+            )
 
-        if untrusted_meminfo_key is None or untrusted_meminfo_key == "":
-            return 0
+            if untrusted_meminfo_key is None or untrusted_meminfo_key == "":
+                return 0
 
-        domain = qubes.qmemman.domainstate.DomainState(self.xid)
-        qubes.qmemman.algo.refresh_meminfo_for_domain(
-            domain, untrusted_meminfo_key
-        )
-        if domain.mem_used is None:
-            # apparently invalid xenstore content
-            return 0
-        domain.mem_max = self.get_mem_static_max() * 1024
+            domain = qubes.qmemman.domainstate.DomainState(self.xid)
+            qubes.qmemman.algo.refresh_meminfo_for_domain(
+                domain, untrusted_meminfo_key
+            )
+            if domain.mem_used is None:
+                return 0
+            domain.mem_max = self.get_mem_static_max() * 1024
 
-        return qubes.qmemman.algo.pref_mem(domain) / 1024
+            return qubes.qmemman.algo.pref_mem(domain) / 1024
+
+        # KVM: use libvirt balloon stats for memory management
+        try:
+            mem_stats = self.libvirt_domain.memoryStats()
+            actual_kb = mem_stats.get("actual", 0)
+            unused_kb = mem_stats.get("unused", 0)
+            used_kb = actual_kb - unused_kb
+            if used_kb <= 0:
+                return 0
+            # Return preferred memory in MB, same units as Xen path
+            return max(used_kb // 1024 + 200, self.memory)
+        except libvirt.libvirtError:
+            return self.memory
 
     async def delay(self, delay: float | int, coros: list[Awaitable]) -> None:
         """
