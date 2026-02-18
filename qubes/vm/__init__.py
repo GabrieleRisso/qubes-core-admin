@@ -546,17 +546,29 @@ class LocalVM(BaseVM):
     #
 
     def create_config_file(self):
-        """Create libvirt's XML domain config file"""
+        """Create libvirt's XML domain config file
+
+        Template search order (first match wins):
+          1. libvirt/{vmm}/by-name/{name}.xml  (per-VM override)
+          2. libvirt/{vmm}-{arch}-user.xml     (arch-specific user override)
+          3. libvirt/{vmm}-{arch}.xml          (arch-specific template)
+          4. libvirt/{vmm}-user.xml            (user override)
+          5. libvirt/{vmm}-dist.xml            (distro override)
+          6. libvirt/{vmm}.xml                 (default)
+        """
 
         def bug(msg, *args):
             raise AssertionError(msg % args if args else msg)
 
         vmm = qubes.config.backend_vmm
+        arch = qubes.config.host_arch
         domain_config = self.app.env.select_template(
             [
                 "libvirt/{vmm}/by-name/{name}.xml".format(
                     vmm=vmm, name=self.name
                 ),
+                "libvirt/{}-{}-user.xml".format(vmm, arch),
+                "libvirt/{}-{}.xml".format(vmm, arch),
                 "libvirt/{}-user.xml".format(vmm),
                 "libvirt/{}-dist.xml".format(vmm),
                 "libvirt/{}.xml".format(vmm),

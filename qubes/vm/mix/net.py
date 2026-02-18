@@ -452,6 +452,13 @@ class NetVMMixin(qubes.events.Emitter):
                 "Deferred attaching libvirt net device because qube is paused"
             )
             return
+
+        # Use vhost-user networking if the netvm has it enabled
+        if self.netvm.features.get("net-backend", "") == "vhost-user":
+            if hasattr(self, "vhost_attach_network"):
+                self.vhost_attach_network()
+                return
+
         self.libvirt_domain.attachDevice(
             self.app.env.get_template("libvirt/devices/net.xml").render(vm=self)
         )
@@ -469,7 +476,10 @@ class NetVMMixin(qubes.events.Emitter):
 
         # Properties extracted from libvirt_domain to support deferred netvm.
         root = lxml.etree.fromstring(self.libvirt_domain.XMLDesc())
-        eth = root.find(".//interface[@type='ethernet']")
+        # Look for vhostuser interface first, fall back to ethernet
+        eth = root.find(".//interface[@type='vhostuser']")
+        if eth is None:
+            eth = root.find(".//interface[@type='ethernet']")
 
         if self.is_paused():
             self.log.warning(

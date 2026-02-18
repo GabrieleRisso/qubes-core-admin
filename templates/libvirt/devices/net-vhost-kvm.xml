@@ -1,0 +1,23 @@
+{# vhost-user network interface for KVM VMs.
+   Used when the netvm has feature 'net-backend=vhost-user'.
+   The vhost-user backend process (running inside the netvm or firewall VM)
+   owns the server-side socket; QEMU connects as client.
+#}
+<interface type="vhostuser">
+    <mac address="{{ vm.mac }}" />
+    <source type="unix" path="{{ vhost_socket_path }}" mode="client"/>
+    <model type="virtio"/>
+{% if vm.features.check_with_template('net-vhost-queues', False) %}
+    <driver name="vhost" queues="{{ vm.features.check_with_template('net-vhost-queues', '1') }}"/>
+{% else %}
+    <driver name="vhost"/>
+{% endif %}
+{% if vm.ip %}
+    <ip address="{{ vm.ip }}" />
+{% endif %}
+{% if vm.ip6 %}
+    <ip address="{{ vm.ip6 }}" family='ipv6' />
+{% endif %}
+</interface>
+
+{# vim: set ft=jinja ts=4 sts=4 sw=4 et : #}

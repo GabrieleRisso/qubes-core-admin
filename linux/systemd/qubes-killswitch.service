@@ -1,0 +1,26 @@
+[Unit]
+Description=Qubes OS Killswitch Security Daemon
+Documentation=https://www.qubes-os.org/
+After=qubesd.service libvirtd.service virtxend.service
+Requires=libvirtd.service
+Wants=qubesd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/qubes-killswitch-daemon
+Restart=on-failure
+RestartSec=1s
+
+# systemd watchdog: if the daemon doesn't send WATCHDOG=1 within
+# 30 seconds, systemd considers it hung and restarts it
+WatchdogSec=30s
+
+# Security hardening
+ProtectSystem=strict
+ReadWritePaths=/var/run/qubes /var/log/qubes /var/lib/qubes
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

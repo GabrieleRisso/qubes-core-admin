@@ -29,6 +29,7 @@ import itertools
 import logging
 import os
 import random
+import socket
 import sys
 import time
 import traceback
@@ -1601,6 +1602,34 @@ class Qubes(qubes.PropertyHolder):
                 if not vm.is_running():
                     vm.on_libvirt_domain_stopped()
 
+    @staticmethod
+    def _notify_killswitch(vm_name, event_name, details=None):
+        """Send a lightweight notification to the killswitch daemon.
+
+        The killswitch daemon listens on a Unix datagram socket for
+        domain event notifications from qubesd.  This is fire-and-forget;
+        failures are silently ignored (the killswitch has its own libvirt
+        connection as a backup).
+        """
+        import json as _json
+        killswitch_sock = "/var/run/qubes/killswitch.sock"
+        if not os.path.exists(killswitch_sock):
+            return
+        try:
+            msg = _json.dumps({
+                "event": "domain_event",
+                "vm": vm_name,
+                "details": {
+                    "libvirt_event": event_name,
+                    **(details or {}),
+                },
+            }).encode("utf-8")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.sendto(msg, killswitch_sock)
+            sock.close()
+        except (OSError, TypeError):
+            pass
+
     def _domain_event_callback(self, _conn, domain, event, _detail, _opaque):
         """Generic libvirt event handler (virConnectDomainEventCallback),
         translate libvirt event into qubes.events.
@@ -1613,6 +1642,9 @@ class Qubes(qubes.PropertyHolder):
         except KeyError:
             # ignore events for unknown domains
             return
+
+        # Notify killswitch daemon (fire-and-forget)
+        self._notify_killswitch(domain.name(), str(event))
 
         if event == libvirt.VIR_DOMAIN_EVENT_STOPPED:
             vm.on_libvirt_domain_stopped()

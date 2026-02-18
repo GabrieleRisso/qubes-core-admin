@@ -1,0 +1,40 @@
+{#
+    ARM64 PCI passthrough via VFIO with ARM SMMU (System MMU).
+
+    On ARM64, VFIO uses the ARM SMMU for DMA isolation instead of
+    Intel VT-d or AMD-Vi. Libvirt handles the SMMU binding transparently
+    through the VFIO driver, so the XML format is largely the same as x86.
+
+    Key differences from x86:
+    - ARM SMMU provides the IOMMU (no Intel/AMD IOMMU)
+    - The 'virt' machine type in QEMU auto-configures SMMU for passthrough
+    - No need for kernel-irqchip=split (ARM GICv3 handles MSI natively)
+    - ACPI IORT table or device tree describes SMMU topology
+
+    SMMU binding is controlled by the kernel's iommu_group for the device.
+    Ensure arm-smmu.disable_bypass=1 is in the host kernel cmdline for
+    security (prevents DMA bypass attacks).
+#}
+<hostdev type="pci" mode="subsystem" managed="yes"
+{% if options.get('no-strict-reset', False) %}
+ nostrictreset="yes"
+{% endif %}
+>
+    <driver name="vfio"/>
+    <source>
+        <address
+            domain="0x{{ device.segment }}"
+            bus="0x{{ device.bus }}"
+            slot="0x{{ device.device }}"
+            function="0x{{ device.function }}" />
+    </source>
+    {#
+        On ARM64, libvirt may need to configure the SMMU for the device.
+        The iommu='on' attribute tells QEMU to enable SMMU translation
+        for this device's DMA. This is only needed when using the
+        'virt' machine type with 'iommu=smmuv3' (configured in the
+        domain XML, not per-device).
+    #}
+</hostdev>
+
+{# vim: set ft=jinja ts=4 sts=4 sw=4 et : #}

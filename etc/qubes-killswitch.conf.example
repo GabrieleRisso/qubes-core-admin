@@ -1,0 +1,67 @@
+# Qubes OS Killswitch Security Daemon Configuration
+#
+# This file configures the qubes-killswitch-daemon, which monitors
+# all VM activity and enforces security policies at the KVM/libvirt
+# level.  Copy this file to /etc/qubes/killswitch.conf and customize.
+#
+# Format: YAML (or JSON if PyYAML is not installed)
+
+# Maximum number of concurrently running VMs.
+# If exceeded, the newest VM start is blocked (killed immediately).
+max_running_vms: 50
+
+# If sys-net stops unexpectedly, trigger a network panic:
+# destroy sys-net and sys-firewall to guarantee no VM can reach
+# the network.
+panic_on_sys_net_compromise: true
+
+# Required netvm chain: if an AppVM's netvm does not trace through
+# this chain, it will be killed on start.  Empty list = no check.
+required_netvm_chain:
+  - sys-net
+  - sys-firewall
+
+# PCI device attachment patterns that trigger an immediate VM kill.
+# Use '*' to block all PCI hotplug.  Patterns are case-insensitive
+# substring matches against the device alias string.
+forbidden_pci_attach_patterns: []
+  # - "usb"       # block USB controller hotplug
+  # - "0000:0"    # block specific PCI address patterns
+
+# Qrexec service patterns that are always blocked.
+# If a VM attempts to call one of these services, it is killed.
+qrexec_blacklist: []
+  # - "qubes.VMShell"
+  # - "qubes.VMExec"
+
+# VMs that the killswitch will not destroy under normal policy
+# (they can still be killed by full_panic).
+protected_vms:
+  - dom0
+  - sys-net
+  - sys-firewall
+
+# Overwrite VM volatile volumes with zeros on shutdown.
+# This prevents data recovery from disk after a VM stops.
+memory_wipe_on_shutdown: true
+
+# Hardware watchdog configuration.
+# The daemon pets /dev/watchdog every 10 seconds.  If it stops
+# (crash, kill, or system compromise), the hardware watchdog
+# triggers a system halt/reset after watchdog_timeout seconds.
+watchdog_device: /dev/watchdog
+watchdog_timeout: 30
+
+# How often (seconds) to run tamper detection checks:
+#   - config file hash integrity
+#   - qubesd process liveness
+#   - libvirt responsiveness
+#   - ptrace (debugger) detection
+tamper_check_interval: 60
+
+# Libvirt connection URI (usually auto-detected)
+# libvirt_uri: "qemu:///system"
+
+# Audit log path for structured JSON event logging.
+# Entries include: timestamp, event type, action, VM name, details.
+audit_log_path: /var/log/qubes/killswitch.log

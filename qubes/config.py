@@ -28,6 +28,7 @@
 
 import os
 import os.path
+import platform
 
 from typing import TypedDict, Dict
 
@@ -38,8 +39,10 @@ def detect_hypervisor() -> str:
     Checks (in order):
       1. QUBES_BACKEND_VMM environment variable (override)
       2. /sys/hypervisor/type == 'xen'
-      3. Presence of virtio bus devices -> 'kvm'
-      4. Default: 'xen'
+      3. Device tree hypervisor node (ARM64)
+      4. DMI sys_vendor (x86, may not exist on ARM64)
+      5. Presence of virtio bus devices -> 'kvm'
+      6. Default: 'kvm' on aarch64, 'xen' on x86_64
     """
     env_vmm = os.environ.get("QUBES_BACKEND_VMM", "").lower()
     if env_vmm in ("xen", "kvm"):
@@ -48,6 +51,19 @@ def detect_hypervisor() -> str:
     try:
         with open("/sys/hypervisor/type", "r") as f:
             if f.read().strip() == "xen":
+                return "xen"
+    except (FileNotFoundError, PermissionError, OSError):
+        pass
+
+    # ARM64: check device tree for hypervisor info
+    try:
+        with open(
+            "/sys/firmware/devicetree/base/hypervisor/compatible", "rb"
+        ) as f:
+            dt_compat = f.read().replace(b"\x00", b" ").decode().strip()
+            if "kvm" in dt_compat:
+                return "kvm"
+            if "xen" in dt_compat:
                 return "xen"
     except (FileNotFoundError, PermissionError, OSError):
         pass
@@ -64,11 +80,18 @@ def detect_hypervisor() -> str:
         if os.listdir("/sys/bus/virtio/devices"):
             return "kvm"
 
+    # Default: aarch64 has no Xen support, assume KVM
+    if platform.machine() == "aarch64":
+        return "kvm"
+
     return "xen"
 
 
 #: The detected backend VMM for this installation
 backend_vmm: str = detect_hypervisor()
+
+#: Host CPU architecture ('x86_64', 'aarch64', etc.)
+host_arch: str = platform.machine()
 
 
 class PoolConfig(TypedDict, total=False):
@@ -107,21 +130,25 @@ system_path = {
     "dom0_services_dir": "/var/run/qubes-service",
 }
 
+def _default_kernelopts_common() -> str:
+    """Return default VM kernel options based on backend and architecture."""
+    base = "root=/dev/mapper/dmroot ro nomodeset "
+    postfix = "rd_NO_PLYMOUTH rd.plymouth.enable=0 plymouth.enable=0 "
+    if backend_vmm == "kvm" and host_arch == "aarch64":
+        return base + "console=ttyAMA0 console=tty0 " + postfix
+    elif backend_vmm == "kvm":
+        return base + "console=ttyS0 " + postfix
+    else:
+        return base + "console=hvc0 " + postfix
+
+
 defaults: Defaults = {
     "libvirt_uri": "qemu:///system" if backend_vmm == "kvm" else "xen:///",
     "memory": 400,
     "hvm_memory": 400,
     "kernelopts": "swiotlb=2048",
     "kernelopts_pcidevs": "",
-    "kernelopts_common": (
-        "root=/dev/mapper/dmroot ro nomodeset console=ttyS0 "
-        "rd_NO_PLYMOUTH rd.plymouth.enable=0 plymouth.enable=0 "
-    )
-    if backend_vmm == "kvm"
-    else (
-        "root=/dev/mapper/dmroot ro nomodeset console=hvc0 "
-        "rd_NO_PLYMOUTH rd.plymouth.enable=0 plymouth.enable=0 "
-    ),
+    "kernelopts_common": _default_kernelopts_common(),
     "private_img_size": 2 * 1024 * 1024 * 1024,
     "root_img_size": 10 * 1024 * 1024 * 1024,
     "pool_configs": {
