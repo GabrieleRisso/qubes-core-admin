@@ -30,6 +30,7 @@ import os.path
 import shutil
 import string
 import subprocess
+import time
 
 from typing import Awaitable
 
@@ -1635,6 +1636,7 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         except qubes.exc.StoragePoolException:
             self.log.exception("Failed to stop storage")
         self._qdb_connection = None
+        self._kvm_start_time = None
         self.fire_event("property-reset:xid", name="xid")
         self.fire_event("property-reset:stubdom_xid", name="stubdom_xid")
         self.fire_event("property-reset:start_time", name="start_time")
@@ -2235,10 +2237,15 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         Writes core config entries to a temp file and runs
         qubesdb-config-inject to push them over the virtio-serial
         channel before the in-VM qubesdb-config-read picks them up.
+
+        These entries bootstrap the guest before the main qubesdb
+        vchan-socket connection is established.  In particular,
+        /qubes-domain-id is required so the guest can determine its
+        vchan CID, and /qubes-transport tells the guest to use
+        vchan-socket even when Xen CPUID leaves are visible (xen-shim).
         """
         sock_path = f"/var/run/qubes/qubesdb.{self.name}.sock"
 
-        # Wait for the virtio-serial socket to appear (created by QEMU)
         for _ in range(50):
             if os.path.exists(sock_path):
                 break
@@ -2256,18 +2263,34 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         config_path = os.path.join(config_dir, f"{self.name}.conf")
 
         try:
+            xen_shim = self.features.check_with_template(
+                "xen-shim", False
+            )
+
             with open(config_path, "w", encoding="ascii") as f:
                 f.write(f"/name={self.name}\n")
-                f.write(f"/qubes-vm-type={self.property_get_default('klass')}\n")
+                f.write(f"/qubes-domain-id={self.xid}\n")
+                f.write(f"/qubes-vm-type="
+                        f"{self.property_get_default('klass')}\n")
                 f.write(f"/qubes-vm-updateable="
                         f"{'True' if getattr(self, 'updateable', False) else 'False'}\n")
                 f.write(f"/qubes-vm-persistence="
                         f"{'full' if getattr(self, 'updateable', False) else 'rw-only'}\n")
                 f.write(f"/qubes-debug-mode="
                         f"{'1' if self.debug else '0'}\n")
+
                 tpl = getattr(self, 'template', None)
-                tpl_name = tpl.name if tpl is not None and hasattr(tpl, 'name') else ''
+                tpl_name = (tpl.name if tpl is not None
+                            and hasattr(tpl, 'name') else '')
                 f.write(f"/qubes-base-template={tpl_name}\n")
+
+                f.write(f"/qubes-transport=vchan-socket\n")
+                if xen_shim:
+                    f.write(f"/qubes-xen-shim=1\n")
+
+                mac = getattr(self, 'mac', None)
+                if mac:
+                    f.write(f"/qubes-mac={mac}\n")
 
                 ip = getattr(self, 'ip', None)
                 if ip:
@@ -2286,9 +2309,16 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
                     if len(parts) >= 2:
                         f.write(f"/qubes-secondary-dns={parts[1]}\n")
 
+                tzname = qubes.utils.get_timezone()
+                if tzname and not self.features.check_with_template(
+                    "anon-timezone", False
+                ):
+                    f.write(f"/qubes-timezone={tzname}\n")
+
             self.log.info(
-                "Injecting QubesDB config via virtio-serial for %s",
-                self.name,
+                "Injecting QubesDB config via virtio-serial for %s "
+                "(xid=%s, xen-shim=%s)",
+                self.name, self.xid, bool(xen_shim),
             )
             await self.start_daemon(
                 "/usr/sbin/qubesdb-config-inject",
@@ -2769,19 +2799,50 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
                 return float(start_time)
             return None
 
-        # KVM: query libvirt for domain info; CPU time (field 4) > 0
-        # means the domain has been running. Use process start time as
-        # approximation since libvirt doesn't expose a precise start
-        # timestamp via the C API.
+        # KVM: libvirt doesn't expose a start timestamp directly.
+        # Use the cached value set during domain-spawn, or fall back
+        # to the QEMU process's creation time via /proc if available.
+        cached = getattr(self, '_kvm_start_time', None)
+        if cached is not None:
+            return cached
         try:
             dom_info = self.libvirt_domain.info()
             if dom_info and dom_info[0] in (
                 libvirt.VIR_DOMAIN_RUNNING,
                 libvirt.VIR_DOMAIN_PAUSED,
             ):
-                import time
-                return time.time()
-        except libvirt.libvirtError:
+                pid = self._get_qemu_pid()
+                if pid:
+                    stat_path = f"/proc/{pid}/stat"
+                    if os.path.exists(stat_path):
+                        with open(stat_path, "r") as f:
+                            fields = f.read().split()
+                        # Field 21 (0-indexed) is starttime in clock
+                        # ticks since boot; convert to epoch seconds.
+                        if len(fields) > 21:
+                            ticks = int(fields[21])
+                            hz = os.sysconf("SC_CLK_TCK")
+                            with open("/proc/stat", "r") as f:
+                                for line in f:
+                                    if line.startswith("btime "):
+                                        btime = int(line.split()[1])
+                                        start = btime + ticks / hz
+                                        self._kvm_start_time = start
+                                        return start
+                # Fallback: record current time (first access)
+                self._kvm_start_time = time.time()
+                return self._kvm_start_time
+        except (libvirt.libvirtError, OSError, ValueError):
+            pass
+        return None
+
+    def _get_qemu_pid(self):
+        """Return the QEMU process PID for this domain, or None."""
+        pid_path = f"/var/run/libvirt/qemu/{self.name}.pid"
+        try:
+            with open(pid_path, "r") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
             pass
         return None
 

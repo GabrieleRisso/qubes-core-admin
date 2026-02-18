@@ -207,7 +207,7 @@
     #}
     <qemu:commandline>
         <qemu:arg value="-accel"/>
-        <qemu:arg value="kvm,xen-version=0x40011,xen-evtchn=on,xen-gnttab=on"/>
+        <qemu:arg value="kvm,xen-version=0x40011"/>
     </qemu:commandline>
 
     <!-- Security: sVirt/SELinux confinement -->

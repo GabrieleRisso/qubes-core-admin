@@ -21,8 +21,8 @@
 
     xen-version=0x40013 = Xen 4.19 (matches Qubes OS 4.3 expectations)
     kernel-irqchip=split is MANDATORY for Xen emulation on x86
-    xen-evtchn=on  enables event channel emulation
-    xen-gnttab=on  enables grant table emulation
+    Event channels and grant tables are included in xen-version support
+    (separate xen-evtchn/xen-gnttab properties removed in QEMU 9.x)
 #}
 {% if vm.audiovm is defined and vm.audiovm %}
  {% set audiovm_xid = vm.audiovm.xid %}
@@ -120,9 +120,11 @@
             <emulator>/usr/bin/qemu-system-x86_64</emulator>
 
             {#
-                Block devices use Xen PV disk interface (xvda, xvdb, ...)
-                via QEMU's if=xen emulation. The guest sees these as
-                /dev/xvdX and loads xen-blkfront driver.
+                Block devices use virtio bus.  The guest sees /dev/vdX
+                and loads virtio-blk.  The Xen shim provides hypercall
+                emulation (CPUID, event channels, grant tables) but does
+                NOT remap virtio disks to xvd* — I/O stays on virtio
+                for performance.
             #}
             {% set counter = {'i': 0} %}
             {% set dd = ['e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
@@ -132,8 +134,7 @@
                 <disk type="block" device="{{ device.devtype }}">
                     <driver name="qemu" type="raw" cache="none" io="native"/>
                     <source dev="{{ device.path }}" />
-                    {# Xen shim: use virtio bus (QEMU Xen emulation maps these
-                       to xvd* inside the guest via the Xen PV layer) #}
+                    {# virtio bus — guest sees /dev/vdX via virtio-blk #}
                     {% if device.name == 'root' %}
                         <target dev="vda" bus="virtio"/>
                     {% elif device.name == 'private' %}
@@ -237,8 +238,8 @@
             Enable Xen 4.19 hypercall emulation with split IRQ chip
             (mandatory for x86 Xen emulation).
 
-        xen-evtchn=on:  Enable Xen event channel emulation
-        xen-gnttab=on:  Enable Xen grant table emulation
+        Event channels and grant tables are included in xen-version
+        (separate properties removed in QEMU 9.x; auto-enabled).
 
         -global virtio-pci.ioeventfd=off:
             Required for compatibility with Xen event channel emulation;
@@ -249,11 +250,9 @@
     #}
     <qemu:commandline>
         <qemu:arg value="-accel"/>
-        <qemu:arg value="kvm,xen-version=0x40013,kernel-irqchip=split,xen-evtchn=on,xen-gnttab=on"/>
+        <qemu:arg value="kvm,xen-version=0x40013,kernel-irqchip=split"/>
         <qemu:arg value="-cpu"/>
         <qemu:arg value="host,+xen-vapic"/>
-        <qemu:arg value="-global"/>
-        <qemu:arg value="virtio-pci.ioeventfd=off"/>
     </qemu:commandline>
 
     <!-- Security: sVirt/SELinux confinement -->
