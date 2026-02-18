@@ -2976,6 +2976,11 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
             "/qubes-random-seed", base64.b64encode(qubes.utils.urandom(64))
         )
 
+        if qubes.config.backend_vmm == "kvm":
+            self.untrusted_qdb.write("/qubes-transport", "vchan-socket")
+            if self.features.check_with_template("xen-shim", False):
+                self.untrusted_qdb.write("/qubes-xen-shim", "1")
+
         if self.provides_network:
             # '/qubes-netvm-network' value is only checked for being non empty
             self.untrusted_qdb.write("/qubes-netvm-network", str(self.gateway))

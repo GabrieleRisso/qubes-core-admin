@@ -195,19 +195,18 @@
         Xen HVM shim: pass QEMU command-line arguments to enable Xen
         emulation on top of KVM.
 
-        --accel kvm,xen-version=0x40011:
-            Enable Xen 4.17 hypercall emulation. QEMU intercepts Xen
-            hypercalls (event channels, grant tables, etc.) and translates
-            them to KVM operations. This allows Xen-expecting guest kernels
-            to run unmodified on KVM.
+        -accel kvm,xen-version=0x40011,xen-evtchn=on,xen-gnttab=on:
+            Enable Xen 4.17 hypercall emulation with event channels and
+            grant tables. QEMU intercepts Xen hypercalls and translates
+            them to KVM operations, allowing Xen-expecting guest kernels
+            to run unmodified.
 
-        -global virtio-pci.ioeventfd=off:
-            Required for compatibility with Xen event channel emulation;
-            QEMU must handle I/O synchronously when emulating Xen.
+        On ARM64 there is no kernel-irqchip=split (ARM GICv3 handles
+        interrupts natively) and no xen-vapic (x86-only feature).
     #}
     <qemu:commandline>
         <qemu:arg value="-accel"/>
-        <qemu:arg value="kvm,xen-version=0x40011"/>
+        <qemu:arg value="kvm,xen-version=0x40011,xen-evtchn=on,xen-gnttab=on"/>
     </qemu:commandline>
 
     <!-- Security: sVirt/SELinux confinement -->
